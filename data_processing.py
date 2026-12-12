@@ -5,7 +5,6 @@ copilot.py, the webpage in app.py. Keep the layers separate on purpose.
 """
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 RAW_NAMES = ["11 march 2025.csv", "budget_data.csv", "budjet (2).csv"]
@@ -132,7 +131,7 @@ def detect_anomalies(df: pd.DataFrame, n: int = 6, k: float = 2.0) -> pd.DataFra
 
 
 def forecast_month(df: pd.DataFrame, month: str) -> dict | None:
-    """Project end-of-month spend using a linear trend on the observed daily totals."""
+    """Project end-of-month spend at the current daily pace (mean of observed days)."""
     sub = df[df["month"] == month]
     if sub.empty:
         return None
@@ -142,23 +141,15 @@ def forecast_month(df: pd.DataFrame, month: str) -> dict | None:
     actual = float(per_day.sum())
 
     remaining = list(range(last_day + 1, days_in_month + 1))
-    if len(per_day) >= 3:
-        x = per_day.index.astype(float).values
-        y = per_day.values.astype(float)
-        slope, intercept = np.polyfit(x, y, 1)
-        projected = [max(0.0, slope * d + intercept) for d in remaining]
-    elif len(per_day) >= 1:
-        avg_daily = float(per_day.values.astype(float).mean())
-        projected = [avg_daily] * len(remaining)
-    else:
-        projected = []
+    avg_daily = float(per_day.values.astype(float).mean()) if len(per_day) else 0.0
+    projected = [avg_daily] * len(remaining)
 
     per_cat = {}
     for cat, g in sub.groupby("category"):
-        avg_daily = g["amount"].sum() / max(last_day, 1)
+        cat_avg_daily = g["amount"].sum() / max(last_day, 1)
         per_cat[cat] = {
             "actual": round(float(g["amount"].sum()), 2),
-            "projected_month_end": round(float(g["amount"].sum() + avg_daily * len(remaining)), 2),
+            "projected_month_end": round(float(g["amount"].sum() + cat_avg_daily * len(remaining)), 2),
         }
 
     return {
@@ -167,7 +158,7 @@ def forecast_month(df: pd.DataFrame, month: str) -> dict | None:
         "last_day_observed": last_day,
         "actual_so_far": round(actual, 2),
         "projected_remaining": round(float(sum(projected)), 2),
-        "projected_month_end": round(actual + float(sum(projected)), 2),
+        "projected_month_end": round(actual + avg_daily * len(remaining), 2),
         "avg_daily_spend": round(actual / max(last_day, 1), 2),
         "per_category": per_cat,
         "series": {str(d): round(float(v), 2) for d, v in per_day.items()},

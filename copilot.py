@@ -103,7 +103,7 @@ class CopilotAgent:
         for cat, b in self.budgets.items():
             rows.append(f"{cat}: ~${b:,.2f}/mo")
         return ("Realistic budgets from your 6-month average +10% buffer:\n" + "\n".join(rows)
-                "\n(Budgets are heuristic, adjustable — not financial advice.)")
+                + "\n(Budgets are heuristic, adjustable — not financial advice.)")
 
     def _answer_savings(self) -> str:
         s = self.savings
@@ -115,12 +115,12 @@ class CopilotAgent:
         if self.anomalies is None or self.anomalies.empty:
             return "No recurring anomalies detected — your spending matches your recent pattern."
         rec = self.anomalies[self.anomalies["recurring"]]
-        count = len(rec)
         top = self.anomalies.iloc[0]
-        detail = (f"{count} month-flag(s) in "
-                  f"{rec['category'].nunique() if not rec.empty else 0} recurring categories. "
-                  f"Worst: {top['category']} in {top['month']} at ${top['spend']:,.2f} "
-                  f"(expected ~${top['expected']:,.2f}, +${top['excess']:,.2f}).")
+        recurring_cats = int(rec["category"].nunique()) if not rec.empty else 0
+        detail = (f"{len(self.anomalies)} month-flag(s); "
+                  + (f"{recurring_cats} recurring category/ies. " if recurring_cats else "No category recurred across months — one-off flags. ")
+                  + f"Worst: {top['category']} in {top['month']} at ${top['spend']:,.2f} "
+                  + f"(expected ~${top['expected']:,.2f}, +${top['excess']:,.2f}).")
         return detail
 
     def _answer_forecast(self) -> str:

@@ -2,15 +2,12 @@
 
 Run:  python -m streamlit run app.py
 """
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import streamlit as st
 
 from data_processing import (
-    load_dataset, monthly_totals, detect_anomalies,
-    forecast_month, realistic_budgets, savings_target, category_monthly_stats,
+    load_dataset, monthly_totals, detect_anomalies, category_monthly_stats,
 )
 from copilot import CopilotAgent
 from ml_model import train, load_model, load_metrics, METRICS_PATH, MODEL_PATH
@@ -45,12 +42,12 @@ with st.sidebar:
     st.metric("History span", f"{df['month'].min()} → {df['month'].max()}")
     st.metric("Total spend", f"${df['amount'].sum():,.0f}")
     st.divider()
-    if st.button("Retrain model", use_container_width=True):
+    if st.button("Retrain model", width='stretch'):
         with st.spinner("Retraining…"):
             model, metrics = train()
         st.cache_data.clear()
         st.success(f"Retrained — accuracy {metrics['accuracy']:.1%}")
-    st.caption("Models: RandomForest(80) on day/hour/month/amount")
+    st.caption("Model: RandomForest(80) — day/hour/month/amount/weekend/log-amount")
 
 # ---------------------------------------------------------------- header
 st.title("Hyper-Personalized Savings & Expense Copilot")
@@ -65,9 +62,9 @@ fcast = agent.forecast
 c1, c2, c3, c4 = st.columns(4)
 with c1: st.metric("Avg monthly spend", f"${agent.savings['avg_monthly_spend']:,.2f}")
 with c2:
-    st.metric("Projected end-of-month", f"${fc['projected_month_end']:,.2f}" if fc else "—")
+    st.metric("Projected end-of-month", f"${fcast['projected_month_end']:,.2f}" if fcast else "—")
 with c3:
-    st.metric("Actual so far", f"${fc['actual_so_far']:,.2f}" if fc else "—")
+    st.metric("Actual so far", f"${fcast['actual_so_far']:,.2f}" if fcast else "—")
 with c4:
     st.metric("Savings target/mo", f"${agent.savings['target_20pct']:,.2f}")
 
@@ -83,7 +80,7 @@ with tab_overview:
     monthly = monthly_totals(df)
     st.bar_chart(monthly["total_spend"], height=300)
     st.subheader("Top categories (6-month avg)")
-    st.dataframe(category_monthly_stats(df).head(10), use_container_width=True)
+    st.dataframe(category_monthly_stats(df).head(10), width='stretch')
 
 # ---------------------------------------------------------------- ML
 with tab_ml:
@@ -125,28 +122,28 @@ with tab_anomalies:
     if anoms.empty:
         st.info("No anomalies detected in the last 6 months.")
     else:
-        st.dataframe(anoms, use_container_width=True, hide_index=True)
+        st.dataframe(anoms, width='stretch', hide_index=True)
         rec = anoms[anoms["recurring"]]
         st.metric("Recurring flagged categories", int(rec["category"].nunique()) if not rec.empty else 0)
 
 # ---------------------------------------------------------------- forecast
 with tab_forecast:
-    st.subheader(f"Cash-flow forecast — {fc['month'] if fc else 'latest month'}")
-    if not fc:
+    st.subheader(f"Cash-flow forecast — {fcast['month'] if fcast else 'latest month'}")
+    if not fcast:
         st.warning("No data available.")
     else:
         a1, a2, a3 = st.columns(3)
-        a1.metric("Actual so far", f"${fc['actual_so_far']:,.2f}")
-        a2.metric("Projected remaining", f"${fc['projected_remaining']:,.2f}")
-        a3.metric("End-of-month projected", f"${fc['projected_month_end']:,.2f}")
+        a1.metric("Actual so far", f"${fcast['actual_so_far']:,.2f}")
+        a2.metric("Projected remaining", f"${fcast['projected_remaining']:,.2f}")
+        a3.metric("End-of-month projected", f"${fcast['projected_month_end']:,.2f}")
 
         st.write("Per-category projection")
-        cats = pd.DataFrame(fc["per_category"]).T.rename(columns={"actual": "Actual", "projected_month_end": "Projected"})
-        st.dataframe(cats, use_container_width=True)
+        cats = pd.DataFrame(fcast["per_category"]).T.rename(columns={"actual": "Actual", "projected_month_end": "Projected"})
+        st.dataframe(cats, width='stretch')
 
-        chart = pd.Series(fc["series"])
+        chart = pd.Series(fcast["series"])
         st.line_chart(chart, height=260)
-        st.caption("Daily spend, actual in-month days (the forecast model projects the remaining days)")
+        st.caption("Daily spend, in-month days so far — the forecast projects the remaining days at the current pace")
 
 # ---------------------------------------------------------------- copilot
 with tab_copilot:
