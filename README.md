@@ -45,6 +45,16 @@ finance-copilot/
   README.md
 ```
 
+
+## Deliverables
+
+Two files sit next to `app.py` (built from the merged dataset + live model metrics):
+
+- **`Finance_Copilot_Documentation.pdf`** — the whole project, start to finish: mission, problem research, architecture, data pipeline, the trained ML model, analytics, the webpage, git build log, how to run, results & honest limitations, hackathon checklist. ~14 pages.
+- **`Finance_Copilot_Deck.pptx`** — the winning pitch deck for the organising committee (problem → evidence → cost → solution → demo → before/after → ML → honesty → team). 12 slides.
+
+Regenerate them with the same chart pipeline (matplotlib + weasyprint + python-pptx) — charts are generated from the committed dataset, never invented.
+
 ## Data
 
 The 3 raw CSVs (`11 march 2025.csv`, `budget_data.csv`, `budjet (2).csv`) are near-identical snapshots
