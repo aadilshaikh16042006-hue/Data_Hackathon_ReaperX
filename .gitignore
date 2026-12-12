@@ -3,4 +3,5 @@ __pycache__/
 *.py[cod]
 .streamlit/
 data/categorizer.joblib
+data/ml_forecaster.joblib
 .DS_Store

@@ -13,8 +13,8 @@ import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingRegressor
+from sklearn.metrics import accuracy_score, classification_report, mean_absolute_percentage_error
 from sklearn.model_selection import train_test_split
 
 # ---------------------------------------------------------------- setup
@@ -141,6 +141,151 @@ def forecast_month(df: pd.DataFrame, month: str):
             "remaining_days": len(remaining)}
 
 
+# ---------------------------------------------------------------- ML month-end forecaster
+ML_FORECAST_PATH = DATA_DIR / "ml_forecaster.joblib"
+FORECAST_FEATURES = ["progress", "days_elapsed", "mtd_spend", "naive", "avg_month"]
+FORECAST_CUTOFFS = [10, 15, 20, 25]
+
+def _complete_months(df: pd.DataFrame) -> list:
+    counts = df.groupby("month")["day_of_month"].agg(["min", "max"])
+    months = []
+    for month, row in counts.iterrows():
+        period = pd.Period(month, freq="M")
+        if row["min"] == 1 and row["max"] >= period.days_in_month - 1:
+            months.append(str(month))
+    if not months:
+        months = sorted(df["month"].unique())[:-1]
+    return sorted(months)
+
+
+def _forecast_training_rows(df: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    complete = _complete_months(df)
+    avg_month = df[df["month"].isin(complete)].groupby("month")["amount"].sum().mean()
+    for month in complete:
+        period = pd.Period(month, freq="M")
+        full = df[df["month"] == month]
+        target = float(full["amount"].sum())
+        for cutoff in FORECAST_CUTOFFS:
+            if cutoff >= period.days_in_month - 1:
+                continue
+            mtd = float(full[full["day_of_month"] <= cutoff]["amount"].sum())
+            progress = cutoff / period.days_in_month
+            naive = mtd / progress
+            if naive <= 0:
+                continue
+            rows.append({
+                "month": month,
+                "progress": progress,
+                "days_elapsed": cutoff,
+                "mtd_spend": mtd,
+                "naive": naive,
+                "avg_month": avg_month,
+                "naive_ratio": target / naive,
+                "target": target,
+            })
+    return pd.DataFrame(rows)
+
+
+def train_forecaster(df: pd.DataFrame | None = None):
+    df = df if df is not None else load_dataset()
+    rows = _forecast_training_rows(df)
+    if len(rows) < 8:
+        return None, {"trained": False, "reason": "Not enough complete months to train"}
+
+    # holdout: the last 6 complete months, measured at day 20
+    months = sorted(rows["month"].unique())
+    holdout_months = months[-6:]
+    holdout = rows[(rows["month"].isin(holdout_months)) & (rows["days_elapsed"] == 20)]
+    train_rows = rows[~rows["month"].isin(holdout_months)]
+
+    model = GradientBoostingRegressor(
+        n_estimators=120, max_depth=2, learning_rate=0.05,
+        loss="huber", random_state=42,
+    )
+    model.fit(train_rows[FORECAST_FEATURES], train_rows["naive_ratio"])
+
+    holdout_ratio = model.predict(holdout[FORECAST_FEATURES])
+    holdout["ml_point"] = holdout["naive"] * holdout_ratio
+    holdout["naive_point"] = holdout["naive"]
+
+    mape_ml = float(mean_absolute_percentage_error(holdout["target"], holdout["ml_point"]))
+    mape_naive = float(mean_absolute_percentage_error(holdout["target"], holdout["naive_point"]))
+    band = float(np.clip(mape_ml * 2, 0.10, 0.35))
+
+    metrics = {
+        "model": "GradientBoostingRegressor(120, depth=2) on month-end ratio",
+        "training_rows": int(len(train_rows)),
+        "holdout_months": int(len(holdout)),
+        "holdout_mape_ml": round(mape_ml, 4),
+        "holdout_mape_naive": round(mape_naive, 4),
+        "interval_band": round(band, 3),
+        "trained_at": pd.Timestamp.now("UTC").isoformat().replace("+00:00", "Z"),
+    }
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    joblib.dump({"model": model, "metrics": metrics,
+                 "avg_month": float(rows["avg_month"].mean())}, ML_FORECAST_PATH)
+    return model, metrics
+
+
+def _load_forecaster():
+    if ML_FORECAST_PATH.exists():
+        try:
+            payload = joblib.load(ML_FORECAST_PATH)
+            return payload["model"], payload["metrics"], payload.get("avg_month")
+        except Exception:
+            pass
+    return None, None, None
+
+
+def predict_ml_month(df: pd.DataFrame, month: str):
+    """ML month-end projection: point + low/high band + honest holdout metrics."""
+    model, metrics, avg_month = _load_forecaster()
+    if model is None:
+        model, metrics = train_forecaster(df)
+        if model is None:
+            return None
+        avg_month = float(df[df["month"].isin(_complete_months(df))].groupby("month")["amount"].sum().mean())
+
+    sub = df[df["month"] == month]
+    if sub.empty:
+        return None
+    period = pd.Period(month, freq="M")
+    days = int(sub["day_of_month"].max())
+    mtd = float(sub["amount"].sum())
+    progress = days / period.days_in_month
+    naive = mtd / progress if progress > 0 else mtd
+    features = pd.DataFrame([{
+        "progress": progress,
+        "days_elapsed": days,
+        "mtd_spend": mtd,
+        "naive": naive,
+        "avg_month": avg_month if avg_month else float(sub["amount"].sum()),
+    }])
+    ratio = float(model.predict(features[FORECAST_FEATURES])[0])
+    ratio = float(np.clip(ratio, 0.55, 1.65))
+    # honest fallback: ML point must be at least the month-to-date pace
+    point = max(naive * ratio, mtd * 1.01)
+    band = metrics.get("interval_band", 0.18)
+    low = max(mtd, point - band * point)
+    high = point + band * point
+    return {
+        "month": month,
+        "point": round(point, 2),
+        "low": round(low, 2),
+        "high": round(high, 2),
+        "naive": round(naive, 2),
+        "mtd_spend": round(mtd, 2),
+        "days_elapsed": days,
+        "days_in_month": period.days_in_month,
+        "holdout_mape_ml": metrics.get("holdout_mape_ml"),
+        "holdout_mape_naive": metrics.get("holdout_mape_naive"),
+        "interval_band": band,
+        "confidence": "high" if band < 0.16 else "medium",
+        "status": "trained",
+    }
+
+
 # ---------------------------------------------------------------- ML
 def train(df: pd.DataFrame | None = None):
     df = load_dataset() if df is None else df
@@ -196,13 +341,19 @@ class CopilotAgent:
         self.savings = savings_target(df)
         self.anomalies = detect_anomalies(df)
         self.stats = category_monthly_stats(df)
+        self.ml_forecast = predict_ml_month(df, self.month)
 
     def summary(self) -> str:
         fc = self.forecast
         if not fc:
             return "Not enough data yet to forecast."
-        return (f"Projected end-of-month spend for {self.month}: "
+        line = (f"Projected end-of-month spend for {self.month}: "
                 f"${fc['projected_month_end']:,.2f} (actual so far ${fc['actual_so_far']:,.2f}).")
+        ml = self.ml_forecast
+        if ml:
+            line += (f" ML forecast (holdout MAPE {ml['holdout_mape_ml']:.1%} vs naive {ml['holdout_mape_naive']:.1%}): "
+                     f"${ml['point']:,.2f}, range ${ml['low']:,.2f} – ${ml['high']:,.2f}.")
+        return line
 
     def recommendations(self):
         recs = [{"title": "Automated savings target",
@@ -311,6 +462,7 @@ st.caption("ML categorizer · recurring-leak detection · end-of-month cash-flow
 metrics = ensure_model()
 agent = get_agent()
 fcast = agent.forecast
+mlfc = agent.ml_forecast
 
 if fcast:
     current_cats = list(fcast["per_category"].keys())
@@ -320,7 +472,8 @@ if fcast:
                  if v["projected_month_end"] > agent.budgets.get(c, 0.0)]
     over_rows.sort(key=lambda x: -x[1])
     over_total = sum(x[1] for x in over_rows)
-    verdict = (f"### 🗓️ {fcast['month']} on pace: **${fcast['projected_month_end']:,.0f}** by end of month "
+    verdict_point = mlfc['point'] if mlfc else fcast['projected_month_end']
+    verdict = (f"### 🗓️ {fcast['month']} on pace: **${verdict_point:,.0f}** by end of month "
                f"— {len(over_rows)} categor{'ries' if len(over_rows) > 1 else 'y'} over budget, "
                f"**${over_total:,.0f}** combined" if over_rows else
                f"### 🗓️ {fcast['month']} on pace: **${fcast['projected_month_end']:,.0f}** by end of month — fully on budget ✅")
@@ -358,7 +511,12 @@ realistic_budget_total = sum(agent.budgets.get(c, 0.0) for c in fcast["per_categ
 c1, c2, c3, c4 = st.columns(4)
 with c1: st.metric("Avg monthly spend", f"${agent.savings['avg_monthly_spend']:,.2f}")
 with c2: st.metric("Budget (this month)", f"${realistic_budget_total:,.2f}" if fcast else "—")
-with c3: st.metric("Projected end-of-month", f"${fcast['projected_month_end']:,.2f}" if fcast else "—")
+with c3:
+    if mlfc:
+        st.metric("ML end-of-month (low–high)", f"${mlfc['point']:,.2f}",
+                  f"${mlfc['low']:,.0f}–${mlfc['high']:,.0f} · {mlfc['holdout_mape_ml']:.1%} holdout")
+    else:
+        st.metric("Projected end-of-month", f"${fcast['projected_month_end']:,.2f}" if fcast else "—")
 with c4: st.metric("Savings target/mo", f"${agent.savings['target_20pct']:,.2f}")
 
 st.divider()
@@ -425,12 +583,23 @@ with tab_forecast:
         a1, a2, a3 = st.columns(3)
         a1.metric("Actual so far", f"${fcast['actual_so_far']:,.2f}")
         a2.metric("Projected remaining", f"${fcast['projected_remaining']:,.2f}")
-        a3.metric("End-of-month projected", f"${fcast['projected_month_end']:,.2f}")
-        st.write("Per-category projection")
+        if mlfc:
+            a3.metric("ML forecast", f"${mlfc['point']:,.2f}",
+                      f"range ${mlfc['low']:,.0f}–${mlfc['high']:,.0f} · {mlfc['holdout_mape_ml']:.1%} holdout MAPE")
+        else:
+            a3.metric("End-of-month projected", f"${fcast['projected_month_end']:,.2f}")
+        st.write("Per-category projection (pace-based, actual trend)")
         cats = pd.DataFrame(fcast["per_category"]).T.rename(columns={"actual": "Actual", "projected_month_end": "Projected"})
         st.dataframe(cats, width="stretch")
         st.line_chart(pd.Series(fcast["series"]), height=260)
         st.caption("Daily spend, in-month days so far — remaining days are projected at the current pace")
+        if mlfc:
+            st.info(
+                f"**ML forecast (honest):** gradient-boosted on a month-end ratio, trained on "
+                f"{_complete_months(df).__len__()} complete months. Holdout (last 6 months, day 20): "
+                f"ML MAPE {mlfc['holdout_mape_ml']:.1%} vs naive pace {mlfc['holdout_mape_naive']:.1%}. "
+                "Treat the range — not the point — as the estimate."
+            )
 
 # ---- Copilot
 with tab_copilot:
