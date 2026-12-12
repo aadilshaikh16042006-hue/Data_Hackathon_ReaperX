@@ -3,46 +3,56 @@
 **Team ReaperX (TEAM08) · Target Code Code602**
 Sector / Domain: Fintech — Financial inclusion & digital commerce
 
-## What it does
+One file (`app.py`) holds everything: data loading → ML training → analytics → copilot agent → Streamlit webpage.
 
-Given a user's raw transaction history, the copilot:
+## Run it (Windows PowerShell)
 
-1. **Categorizes transactions with a trained ML model** (random-forest classifier on day/hour/month/amount).
-2. **Detects recurring spending anomalies** (a category spending above its own recent mean + 2σ in multiple months).
-3. **Forecasts end-of-month cash flow** (linear trend on daily spend for the current month).
-4. **Recommends hyper-personalized category budgets** (6-month average + 10% buffer) and an **automated savings target** (20% of average monthly spend).
+```powershell
+# 1) from the finance-copilot\ folder
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
 
-## Quick start
+# 2) (optional) train the model — the webpage auto-trains on first load
+.venv\Scripts\python -c "from app import train; train()"
+
+# 3) start the webpage
+.venv\Scripts\python -m streamlit run app.py
+```
+
+Then open the local URL Streamlit prints (e.g. `http://localhost:8501`).
+
+> Tip: on Windows the venv paths are `.venv\Scripts\`, not `.venv/bin/` (that's Linux/macOS). Keep them consistent.
+
+## Run it (Linux / macOS)
 
 ```bash
-python3 -m venv --system-site-packages .venv   # or: python3 -m venv .venv
+python3 -m venv --system-site-packages .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python ml_model.py      # trains the categorizer → data/metrics.json
+.venv/bin/python -c "from app import train; train()"
 .venv/bin/python -m streamlit run app.py
 ```
 
-Then open the URL Streamlit prints (or the platform preview).
-
-## Architecture (small file architecture)
+## Architecture (few files, less code)
 
 ```
 finance-copilot/
-  data/
-    transactions.csv   # merged, de-duplicated clean dataset (committed)
-    metrics.json       # model evaluation metrics (committed)
-  app.py               # Streamlit webpage (the "webpage" deliverable)
-  copilot.py           # agent: recommendations + Q&A answers
-  data_processing.py   # load / clean / features / aggregation / forecast
-  ml_model.py          # trains + persists the ML model (one command)
+  app.py              # the whole product: data + model + analytics + agent + webpage
   requirements.txt
+  data/
+    transactions.csv  # merged, clean dataset (committed)
+    metrics.json      # model metrics (committed)
+    categorizer.joblib# trained model (gitignored — retrained on first run)
+  README.md
 ```
 
-## Note on data
+## Data
 
-The 3 raw CSVs supplied (`11 march 2025.csv`, `budget_data.csv`, `budjet (2).csv`) are near-identical
-snapshots of the same transaction history. They were merged and de-duplicated into
-`data/transactions.csv` — this is the union, which equals `11 march 2025.csv`
-(4,597 rows, Jul 2022 → Mar 2025).
+The 3 raw CSVs (`11 march 2025.csv`, `budget_data.csv`, `budjet (2).csv`) are near-identical snapshots
+of the same transaction history. They are merged + de-duplicated into `data/transactions.csv`
+(the fullest file is a superset of the other two — the union equals it, 4,597 rows, Jul 2022 → Mar 2025).
+Known typos are normalized: Restuarant→Restaurant, Coffe→Coffee, joy→Fun, Market→Groceries,
+Business lunch→Business Lunch.
 
-Known category typos (`Restuarant`, `Coffe`, `joy`, `Market`, `Business lunch`) are normalized to
-`Restaurant`, `Coffee`, `Fun`, `Groceries`, `Business Lunch`.
+The ML categorizer (RandomForest, 6 features) reached 55.5% accuracy — the dataset has no merchant/
+description text, so this is a real but conservative result. It pairs the trained model with
+an interactive agent (budgets, leaks, forecast, savings target) in the same webpage.

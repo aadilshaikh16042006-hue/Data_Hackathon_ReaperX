@@ -1,39 +1,294 @@
-"""Finance Copilot — Streamlit webpage (the "webpage" deliverable).
+"""Finance Copilot — ONE-file prototype (TEAM ReaperX · Code602).
+
+Hyper-Personalized Savings & Expense Copilot Agent:
+  ML categorizer → recurring-leak detection → end-of-month cash-flow forecast
+  → personalized budgets & savings targets, wrapped in a Streamlit webpage.
 
 Run:  python -m streamlit run app.py
 """
+import json
+from pathlib import Path
+
+import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, classification_report
+from sklearn.model_selection import train_test_split
 
-from data_processing import (
-    load_dataset, monthly_totals, detect_anomalies, category_monthly_stats,
-)
-from copilot import CopilotAgent
-from ml_model import train, load_model, load_metrics, METRICS_PATH, MODEL_PATH
+# ---------------------------------------------------------------- setup
+BASE = Path(__file__).resolve().parent
+DATA_DIR = BASE / "data"
+MERGED_CSV = DATA_DIR / "transactions.csv"
+MODEL_PATH = DATA_DIR / "categorizer.joblib"
+METRICS_PATH = DATA_DIR / "metrics.json"
+UPLOADS_DIR = BASE.parent / "uploads"          # the source raw CSVs (optional)
+FALLBACK_RAW = ["11 march 2025.csv", "budget_data.csv", "budjet (2).csv"]
 
-st.set_page_config(page_title="Finance Copilot · ReaperX Code602", layout="wide")
+TYPOS = {"restuarant": "Restaurant", "coffe": "Coffee", "joy": "Fun",
+         "market": "Groceries", "business lunch": "Business Lunch"}
+FEATURES = ["day_of_week", "hour", "month_num", "amount", "is_weekend", "log_amount"]
+TARGET = "category"
+MIN_SAMPLES = 5
 
 # ---------------------------------------------------------------- data
+def _clean(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"], errors="coerce", utc=True)
+    df = df.dropna(subset=["date"])
+    df["amount"] = pd.to_numeric(df["amount"], errors="coerce").round(2)
+    df = df.dropna(subset=["amount"])
+    cat = df["category"].astype(str).str.strip().str.lower()
+    df["category"] = cat.map(lambda c: TYPOS.get(c, c.title()))
+    df["month"] = df["date"].dt.strftime("%Y-%m")
+    df["day_of_week"] = df["date"].dt.dayofweek
+    df["hour"] = df["date"].dt.hour
+    df["day_of_month"] = df["date"].dt.day
+    df["month_num"] = df["date"].dt.month
+    return df.sort_values("date").reset_index(drop=True)
+
+
+def load_dataset() -> pd.DataFrame:
+    """Merged, clean transactions. Uses the committed CSV; builds it from the
+    raw uploads folder only if the committed file is missing."""
+    if MERGED_CSV.exists():
+        return _clean(pd.read_csv(MERGED_CSV, parse_dates=["date"]))
+    frames = []
+    for name in FALLBACK_RAW:
+        p = UPLOADS_DIR / name
+        if p.exists():
+            frames.append(pd.read_csv(p))
+    if not frames:
+        raise FileNotFoundError("data/transactions.csv missing and no raw uploads folder found")
+    df = pd.concat(frames, ignore_index=True)
+    df = df.drop_duplicates(subset=["date", "category", "amount"]).copy()
+    df = _clean(df)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    df.to_csv(MERGED_CSV, index=False)
+    return df
+
+
+# ---------------------------------------------------------------- analytics
+def monthly_totals(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.groupby("month")["amount"].agg(total_spend="sum", transactions="count")
+    return out.round(2)
+
+
+def category_monthly_stats(df: pd.DataFrame, n: int = 6) -> pd.DataFrame:
+    spend = df.groupby(["month", "category"])["amount"].sum().unstack(fill_value=0.0)
+    recent = spend.tail(n)
+    return pd.DataFrame({"avg_monthly": recent.mean().round(2),
+                         "std_monthly": recent.std(ddof=0).round(2).fillna(0.0)}).sort_values("avg_monthly", ascending=False)
+
+
+def realistic_budgets(df: pd.DataFrame, n: int = 6, buffer: float = 0.10) -> pd.Series:
+    return (category_monthly_stats(df, n)["avg_monthly"] * (1.0 + buffer)).round(2)
+
+
+def savings_target(df: pd.DataFrame) -> dict:
+    monthly = df.groupby("month")["amount"].sum()
+    avg = float(monthly.tail(6).mean())
+    return {"avg_monthly_spend": round(avg, 2), "target_20pct": round(avg * 0.20, 2),
+            "window_months": int(monthly.tail(6).shape[0])}
+
+
+def detect_anomalies(df: pd.DataFrame, n: int = 6, k: float = 2.0) -> pd.DataFrame:
+    spend = df.groupby(["month", "category"])["amount"].sum().unstack(fill_value=0.0)
+    recent = spend.tail(n)
+    rows = []
+    for cat in recent.columns:
+        hist = recent[cat]
+        if len(hist) < 3 or hist.mean() <= 0:
+            continue
+        mu, sd = hist.mean(), hist.std(ddof=0)
+        for month, value in hist.items():
+            if sd > 0 and value > mu + k * sd:
+                rows.append({"category": cat, "month": month, "spend": round(float(value), 2),
+                             "expected": round(float(mu), 2), "excess": round(float(value - mu), 2)})
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        flagged = out.groupby("category")["month"].count()
+        out["recurring"] = out["category"].isin(flagged[flagged >= 2].index)
+        out = out.sort_values(["recurring", "excess"], ascending=[False, False]).reset_index(drop=True)
+    return out
+
+
+def forecast_month(df: pd.DataFrame, month: str):
+    """Project end-of-month at the current pace (mean daily spend over observed days)."""
+    sub = df[df["month"] == month]
+    if sub.empty:
+        return None
+    days_in_month = pd.Period(month).days_in_month
+    per_day = sub.groupby("day_of_month")["amount"].sum()
+    last_day = int(per_day.index.max())
+    actual = float(per_day.sum())
+    remaining = list(range(last_day + 1, days_in_month + 1))
+    avg_daily = float(per_day.values.astype(float).mean()) if len(per_day) else 0.0
+
+    per_cat = {}
+    for cat, g in sub.groupby("category"):
+        cat_avg_daily = g["amount"].sum() / max(last_day, 1)
+        per_cat[cat] = {"actual": round(float(g["amount"].sum()), 2),
+                        "projected_month_end": round(float(g["amount"].sum() + cat_avg_daily * len(remaining)), 2)}
+
+    return {"month": month, "days_in_month": days_in_month, "last_day_observed": last_day,
+            "actual_so_far": round(actual, 2), "projected_remaining": round(avg_daily * len(remaining), 2),
+            "projected_month_end": round(actual + avg_daily * len(remaining), 2),
+            "avg_daily_spend": round(actual / max(last_day, 1), 2),
+            "per_category": per_cat,
+            "series": {str(d): round(float(v), 2) for d, v in per_day.items()},
+            "remaining_days": len(remaining)}
+
+
+# ---------------------------------------------------------------- ML
+def train(df: pd.DataFrame | None = None):
+    df = load_dataset() if df is None else df
+    base = ["day_of_week", "hour", "month_num", "amount", TARGET]
+    df = df.dropna(subset=base).reset_index(drop=True)
+    df["is_weekend"] = df["day_of_week"].isin([5, 6]).astype(int)
+    df["log_amount"] = np.log1p(df["amount"])
+    rare = df[TARGET].value_counts()
+    rare_map = {c: "Other" for c in rare[rare < MIN_SAMPLES].index if c != "Other"}
+    df[TARGET] = df[TARGET].map(lambda c: rare_map.get(c, c))
+
+    X = df[FEATURES].astype(float)
+    y = df[TARGET]
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+    model = RandomForestClassifier(n_estimators=80, random_state=42, n_jobs=-1)
+    model.fit(X_train, y_train)
+    acc = accuracy_score(y_test, model.predict(X_test))
+    report = classification_report(y_test, model.predict(X_test), output_dict=True, zero_division=0)
+    per_class = {cat: {"precision": round(m.get("precision", 0.0), 3),
+                       "recall": round(m.get("recall", 0.0), 3),
+                       "f1": round(m.get("f1-score", 0.0), 3)}
+                  for cat, m in report.items() if isinstance(m, dict) and "f1-score" in m}
+
+    metrics = {"model": "RandomForestClassifier(n_estimators=80, random_state=42)",
+               "features": FEATURES, "target": TARGET,
+               "n_transactions": int(len(df)), "n_train": int(len(y_train)), "n_test": int(len(y_test)),
+               "accuracy": round(float(acc), 3), "per_category_f1": per_class,
+               "weak_categories": [c for c, _ in sorted(per_class.items(), key=lambda kv: kv[1]["f1"])[:3]],
+               "generated_at": pd.Timestamp.now("UTC").isoformat().replace("+00:00", "Z")}
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    joblib.dump(model, MODEL_PATH)
+    METRICS_PATH.write_text(json.dumps(metrics, indent=2))
+    return model, metrics
+
+
+def load_model():
+    return joblib.load(MODEL_PATH)
+
+
+def load_metrics():
+    return json.loads(METRICS_PATH.read_text()) if METRICS_PATH.exists() else None
+
+
+# ---------------------------------------------------------------- agent
+class CopilotAgent:
+    """Small rule-based agent — deterministic, no external LLM needed."""
+
+    def __init__(self, df: pd.DataFrame):
+        self.df = df
+        self.month = str(df["month"].max())
+        self.forecast = forecast_month(df, self.month)
+        self.budgets = realistic_budgets(df)
+        self.savings = savings_target(df)
+        self.anomalies = detect_anomalies(df)
+        self.stats = category_monthly_stats(df)
+
+    def summary(self) -> str:
+        fc = self.forecast
+        if not fc:
+            return "Not enough data yet to forecast."
+        return (f"Projected end-of-month spend for {self.month}: "
+                f"${fc['projected_month_end']:,.2f} (actual so far ${fc['actual_so_far']:,.2f}).")
+
+    def recommendations(self):
+        recs = [{"title": "Automated savings target",
+                 "value": f"${self.savings['target_20pct']:,.2f} / month",
+                 "detail": f"20% of your avg monthly spend "
+                           f"(${self.savings['avg_monthly_spend']:,.2f}) over {self.savings['window_months']} months"}]
+        an = self.anomalies
+        if an is not None and not an.empty:
+            rec_rows = an[an["recurring"]]
+            top = an.iloc[0]
+            recs.append({"title": "Recurring spending leaks",
+                         "value": f"{len(rec_rows) if not rec_rows.empty else len(an)} month-flag(s)",
+                         "detail": f"Top leak: {top['category']} (+${top['excess']:,.2f} vs norm)"})
+        else:
+            recs.append({"title": "Spending leaks", "value": "No recurring anomalies",
+                         "detail": "No category is spending above its normal pattern."})
+        if self.forecast:
+            over = []
+            for cat, v in self.forecast["per_category"].items():
+                bud = self.budgets.get(cat)
+                if bud and v["projected_month_end"] > bud:
+                    over.append((cat, v["projected_month_end"], bud))
+            if over:
+                cat, proj, bud = max(over, key=lambda x: x[1] - x[2])
+                recs.append({"title": "Biggest over-budget category", "value": cat,
+                             "detail": f"Projected ${proj:,.2f} vs ${bud:,.2f} budget (+${proj - bud:,.2f})"})
+            else:
+                recs.append({"title": "Budget health", "value": "All categories on track",
+                             "detail": "No category is projected over its realistic budget."})
+        return recs
+
+    def ask(self, question: str) -> str:
+        q = question.lower()
+        if any(w in q for w in ["budget", "limit", "cap"]):
+            return "Realistic budgets from your 6-month average +10% buffer:\n" + \
+                   "\n".join(f"{c}: ~${b:,.2f}/mo" for c, b in self.budgets.items()) + \
+                   "\n(Heuristic, adjustable — not financial advice.)"
+        if any(w in q for w in ["sav", "goal", "target"]):
+            s = self.savings
+            return (f"Automated savings target: ${s['target_20pct']:,.2f}/mo "
+                    f"(20% of your avg monthly spend of ${s['avg_monthly_spend']:,.2f}).")
+        if any(w in q for w in ["anomal", "leak", "spike", "weird", "recurring"]):
+            an = self.anomalies
+            if an is None or an.empty:
+                return "No recurring anomalies detected — spending matches your recent pattern."
+            rec = an[an["recurring"]]
+            top = an.iloc[0]
+            n = int(rec["category"].nunique()) if not rec.empty else 0
+            msg = (f"{len(an)} month-flag(s); "
+                   + (f"{n} recurring category/ies. " if n else "No category recurred across months — one-off flags. ")
+                   + f"Worst: {top['category']} in {top['month']} at ${top['spend']:,.2f} "
+                   + f"(expected ~${top['expected']:,.2f}, +${top['excess']:,.2f}).")
+            return msg
+        if any(w in q for w in ["forecast", "end", "month", "outlook"]):
+            fc = self.forecast
+            if not fc:
+                return "Not enough data to forecast."
+            return (f"Forecast for {self.month}: end-of-month ≈ ${fc['projected_month_end']:,.2f} "
+                    f"(actual ${fc['actual_so_far']:,.2f}, ~${fc['avg_daily_spend']:,.2f}/day, "
+                    f"{fc['remaining_days']} days left).")
+        if any(w in q for w in ["top", "most", "biggest", "highest"]):
+            top3 = self.stats.sort_values("avg_monthly", ascending=False).head(3)
+            return "Top categories (6-month avg):\n" + "\n".join(f"{c}: ~${r['avg_monthly']:,.2f}/mo" for c, r in top3.iterrows())
+        return "I can answer: budgets, savings target, anomalies/leaks, end-of-month forecast, top categories. Try one."
+
+
+# ---------------------------------------------------------------- streamlit UI
+st.set_page_config(page_title="Finance Copilot · ReaperX Code602", layout="wide")
+
 @st.cache_data(show_spinner=False)
-def get_dataset() -> pd.DataFrame:
+def get_dataset():
     return load_dataset()
 
 @st.cache_data(show_spinner=False)
-def get_agent() -> CopilotAgent:
+def get_agent():
     return CopilotAgent(get_dataset())
 
 def ensure_model():
-    """Train automatically on first run so the ML pairing is never 'missing'."""
     if not METRICS_PATH.exists() or not MODEL_PATH.exists():
-        with st.spinner("Training categorizer (one-off job…)"):
-            model, metrics = train()
-        st.success("Model trained — accuracy "
-                   f"{metrics['accuracy']:.1%}")
+        with st.spinner("Training categorizer (first run…)"):
+            _, metrics = train()
+        st.success(f"Model trained — accuracy {metrics['accuracy']:.1%}")
         return metrics
     return load_metrics()
 
-# ---------------------------------------------------------------- sidebar
+# sidebar
 with st.sidebar:
     st.title("ReaperX · Code602")
     st.caption("Fintech — Financial inclusion & digital commerce")
@@ -42,47 +297,43 @@ with st.sidebar:
     st.metric("History span", f"{df['month'].min()} → {df['month'].max()}")
     st.metric("Total spend", f"${df['amount'].sum():,.0f}")
     st.divider()
-    if st.button("Retrain model", width='stretch'):
+    if st.button("Retrain model", width="stretch"):
         with st.spinner("Retraining…"):
-            model, metrics = train()
+            _, metrics = train()
         st.cache_data.clear()
         st.success(f"Retrained — accuracy {metrics['accuracy']:.1%}")
-    st.caption("Model: RandomForest(80) — day/hour/month/amount/weekend/log-amount")
+    st.caption("Model: RandomForest(80)")
 
-# ---------------------------------------------------------------- header
+# header
 st.title("Hyper-Personalized Savings & Expense Copilot")
-st.caption("Trained-ML spending categories · recurring-leak detection · end-of-month cash-flow forecast · "
+st.caption("ML categorizer · recurring-leak detection · end-of-month cash-flow forecast · "
            "personalized budgets & savings targets")
 
 metrics = ensure_model()
 agent = get_agent()
 fcast = agent.forecast
 
-# ---------------------------------------------------------------- KPIs
+# KPI row
 c1, c2, c3, c4 = st.columns(4)
 with c1: st.metric("Avg monthly spend", f"${agent.savings['avg_monthly_spend']:,.2f}")
-with c2:
-    st.metric("Projected end-of-month", f"${fcast['projected_month_end']:,.2f}" if fcast else "—")
-with c3:
-    st.metric("Actual so far", f"${fcast['actual_so_far']:,.2f}" if fcast else "—")
-with c4:
-    st.metric("Savings target/mo", f"${agent.savings['target_20pct']:,.2f}")
+with c2: st.metric("Projected end-of-month", f"${fcast['projected_month_end']:,.2f}" if fcast else "—")
+with c3: st.metric("Actual so far", f"${fcast['actual_so_far']:,.2f}" if fcast else "—")
+with c4: st.metric("Savings target/mo", f"${agent.savings['target_20pct']:,.2f}")
 
 st.divider()
 
 tab_overview, tab_ml, tab_anomalies, tab_forecast, tab_copilot = st.tabs(
-    ["Overview", "ML Categorizer", "Recurring Leaks", "Cash-Flow Forecast", "Copilot Agent"]
-)
+    ["Overview", "ML Categorizer", "Recurring Leaks", "Cash-Flow Forecast", "Copilot Agent"])
 
-# ---------------------------------------------------------------- overview
+# overview
 with tab_overview:
     st.subheader("Monthly spend")
     monthly = monthly_totals(df)
     st.bar_chart(monthly["total_spend"], height=300)
     st.subheader("Top categories (6-month avg)")
-    st.dataframe(category_monthly_stats(df).head(10), width='stretch')
+    st.dataframe(category_monthly_stats(df).head(10), width="stretch")
 
-# ---------------------------------------------------------------- ML
+# ML categorizer
 with tab_ml:
     st.subheader("Trained categorizer")
     if metrics:
@@ -95,25 +346,24 @@ with tab_ml:
     st.subheader("Classify a transaction")
     with st.form("classify"):
         col1, col2 = st.columns(2)
-        day_of_week = col1.selectbox("Day of week", range(7), format_func=lambda i: ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][i])
-        hour = col1.number_input("Hour of day (0-23)", 0, 23, 12)
+        day_of_week = col1.selectbox("Day of week", range(7),
+                                     format_func=lambda i: ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][i])
+        hour = col1.number_input("Hour (0-23)", 0, 23, 12)
         month_num = col2.slider("Month of year", 1, 12, 3)
         amount = col2.number_input("Amount ($)", 0.0, 10_000.0, 25.0)
         submitted = st.form_submit_button("Classify")
     if submitted:
         try:
             model = load_model()
-            is_weekend = 1 if day_of_week in (5, 6) else 0
-            X = pd.DataFrame(
-                [[day_of_week, hour, month_num, amount, is_weekend, float(np.log1p(amount))]],
-                columns=["day_of_week", "hour", "month_num", "amount", "is_weekend", "log_amount"],
-            )
+            X = pd.DataFrame([[day_of_week, hour, month_num, amount,
+                               1 if day_of_week in (5, 6) else 0, float(np.log1p(amount))]],
+                             columns=FEATURES)
             pred = model.predict(X)[0]
             st.success(f"Predicted category: **{pred}**")
         except Exception as e:
             st.error(f"Model not ready: {e}")
 
-# ---------------------------------------------------------------- anomalies
+# recurring leaks
 with tab_anomalies:
     st.subheader("Recurring spending leaks")
     st.caption("A category is flagged when monthly spend exceeds its recent mean + 2σ. "
@@ -122,11 +372,11 @@ with tab_anomalies:
     if anoms.empty:
         st.info("No anomalies detected in the last 6 months.")
     else:
-        st.dataframe(anoms, width='stretch', hide_index=True)
-        rec = anoms[anoms["recurring"]]
-        st.metric("Recurring flagged categories", int(rec["category"].nunique()) if not rec.empty else 0)
+        st.dataframe(anoms, width="stretch", hide_index=True)
+        n_rec = int(anoms[anoms["recurring"]]["category"].nunique()) if (anoms["recurring"]).any() else 0
+        st.metric("Recurring flagged categories", n_rec)
 
-# ---------------------------------------------------------------- forecast
+# cash-flow forecast
 with tab_forecast:
     st.subheader(f"Cash-flow forecast — {fcast['month'] if fcast else 'latest month'}")
     if not fcast:
@@ -136,18 +386,15 @@ with tab_forecast:
         a1.metric("Actual so far", f"${fcast['actual_so_far']:,.2f}")
         a2.metric("Projected remaining", f"${fcast['projected_remaining']:,.2f}")
         a3.metric("End-of-month projected", f"${fcast['projected_month_end']:,.2f}")
-
         st.write("Per-category projection")
         cats = pd.DataFrame(fcast["per_category"]).T.rename(columns={"actual": "Actual", "projected_month_end": "Projected"})
-        st.dataframe(cats, width='stretch')
+        st.dataframe(cats, width="stretch")
+        st.line_chart(pd.Series(fcast["series"]), height=260)
+        st.caption("Daily spend, in-month days so far — remaining days are projected at the current pace")
 
-        chart = pd.Series(fcast["series"])
-        st.line_chart(chart, height=260)
-        st.caption("Daily spend, in-month days so far — the forecast projects the remaining days at the current pace")
-
-# ---------------------------------------------------------------- copilot
+# copilot agent
 with tab_copilot:
-    st.subheader("Copilot recommendation cards")
+    st.subheader("Recommendation cards")
     for rec in agent.recommendations():
         with st.container(border=True):
             st.markdown(f"**{rec['title']}** — {rec['value']}")
