@@ -269,7 +269,7 @@ class CopilotAgent:
         return "I can answer: budgets, savings target, anomalies/leaks, end-of-month forecast, top categories. Try one."
 
 
-# ---------------------------------------------------------------- streamlit UI
+# ================================================================ UI
 st.set_page_config(page_title="Finance Copilot · ReaperX Code602", layout="wide")
 
 @st.cache_data(show_spinner=False)
@@ -288,7 +288,7 @@ def ensure_model():
         return metrics
     return load_metrics()
 
-# sidebar
+# ---------------------------------------------------- sidebar
 with st.sidebar:
     st.title("ReaperX · Code602")
     st.caption("Fintech — Financial inclusion & digital commerce")
@@ -302,56 +302,97 @@ with st.sidebar:
             _, metrics = train()
         st.cache_data.clear()
         st.success(f"Retrained — accuracy {metrics['accuracy']:.1%}")
-    st.caption("Model: RandomForest(80)")
+    st.caption("Model: RandomForest(80) — day/hour/month/amount/weekend/log-amount")
 
-# header
+# ---------------------------------------------------- header + verdict
 st.title("Hyper-Personalized Savings & Expense Copilot")
-st.caption("ML categorizer · recurring-leak detection · end-of-month cash-flow forecast · "
-           "personalized budgets & savings targets")
+st.caption("ML categorizer · recurring-leak detection · end-of-month cash-flow forecast · personalized budgets & savings targets")
 
 metrics = ensure_model()
 agent = get_agent()
 fcast = agent.forecast
 
-# KPI row
+if fcast:
+    current_cats = list(fcast["per_category"].keys())
+    total_budget = sum(agent.budgets.get(c, 0.0) for c in current_cats)
+    over_rows = [(c, v["projected_month_end"] - agent.budgets.get(c, 0.0))
+                 for c, v in fcast["per_category"].items()
+                 if v["projected_month_end"] > agent.budgets.get(c, 0.0)]
+    over_rows.sort(key=lambda x: -x[1])
+    over_total = sum(x[1] for x in over_rows)
+    verdict = (f"### 🗓️ {fcast['month']} on pace: **${fcast['projected_month_end']:,.0f}** by end of month "
+               f"— {len(over_rows)} categor{'ries' if len(over_rows) > 1 else 'y'} over budget, "
+               f"**${over_total:,.0f}** combined" if over_rows else
+               f"### 🗓️ {fcast['month']} on pace: **${fcast['projected_month_end']:,.0f}** by end of month — fully on budget ✅")
+    st.info(verdict)
+
+    # ---- Leak → Savings (the unique card) ----
+    with st.container(border=True):
+        st.markdown("#### 💡 Leak → Savings")
+        st.caption("Our flagship flow: find the leak, redirect it into your savings goal.")
+        c_leak, c_redirect, c_progress = st.columns([1.3, 1, 1.3])
+        with c_leak:
+            st.markdown("**Biggest leak**")
+            if over_rows:
+                st.markdown(f"**{over_rows[0][0]}**")
+                st.caption(f"over budget by ${over_rows[0][1]:,.0f} (projected ${fcast['per_category'][over_rows[0][0]]['projected_month_end']:,.0f} vs ${agent.budgets[over_rows[0][0]]:,.0f})")
+            else:
+                st.markdown("**None — on budget** 🎉")
+                st.caption("Every category is projected under its realistic budget.")
+        with c_redirect:
+            st.markdown("**Redirect to savings**")
+            st.markdown(f"**${over_total:,.2f}**" if over_rows else "**$0.00**")
+            st.caption("moved from over-budget categories into your monthly savings")
+        with c_progress:
+            st.markdown("**Progress to savings target**")
+            target = agent.savings["target_20pct"]
+            pct = min(1.0, over_total / target) if target > 0 else 0.0
+            st.progress(pct)
+            st.caption(f"${over_total:,.0f} redirected = {pct:.0%} of your ${target:,.0f}/mo target")
+        st.info(f"Saving ${over_total:,.2f} this month puts you back in control — "
+                f"half of it is already identified just from the forecast." if over_rows else
+                "Saving this month is already on track — keep it rolling.")
+
+# ---- KPI row
+realistic_budget_total = sum(agent.budgets.get(c, 0.0) for c in fcast["per_category"]) if fcast else 0.0
 c1, c2, c3, c4 = st.columns(4)
 with c1: st.metric("Avg monthly spend", f"${agent.savings['avg_monthly_spend']:,.2f}")
-with c2: st.metric("Projected end-of-month", f"${fcast['projected_month_end']:,.2f}" if fcast else "—")
-with c3: st.metric("Actual so far", f"${fcast['actual_so_far']:,.2f}" if fcast else "—")
+with c2: st.metric("Budget (this month)", f"${realistic_budget_total:,.2f}" if fcast else "—")
+with c3: st.metric("Projected end-of-month", f"${fcast['projected_month_end']:,.2f}" if fcast else "—")
 with c4: st.metric("Savings target/mo", f"${agent.savings['target_20pct']:,.2f}")
 
 st.divider()
 
-tab_overview, tab_ml, tab_anomalies, tab_forecast, tab_copilot = st.tabs(
-    ["Overview", "ML Categorizer", "Recurring Leaks", "Cash-Flow Forecast", "Copilot Agent"])
+tab_overview, tab_ml, tab_leaks, tab_forecast, tab_copilot = st.tabs(
+    ["📊 Overview", "🤖 ML Categorizer", "🚨 Leaks", "📈 Cash-Flow Forecast", "💬 Copilot"])
 
-# overview
+# ---- Overview
 with tab_overview:
-    st.subheader("Monthly spend")
+    st.subheader("Monthly spend — your last 3 years")
     monthly = monthly_totals(df)
     st.bar_chart(monthly["total_spend"], height=300)
     st.subheader("Top categories (6-month avg)")
     st.dataframe(category_monthly_stats(df).head(10), width="stretch")
 
-# ML categorizer
+# ---- ML Categorizer
 with tab_ml:
     st.subheader("Trained categorizer")
     if metrics:
         m1, m2, m3 = st.columns(3)
         m1.metric("Accuracy", f"{metrics['accuracy']:.1%}")
-        m2.metric("Train", f"{metrics['n_train']:,}")
-        m3.metric("Test", f"{metrics['n_test']:,}")
+        m2.metric("Train samples", f"{metrics['n_train']:,}")
+        m3.metric("Test samples", f"{metrics['n_test']:,}")
         st.caption("Weak categories (lowest F1): " + ", ".join(metrics.get("weak_categories", [])))
     st.divider()
-    st.subheader("Classify a transaction")
-    with st.form("classify"):
+    st.subheader("Try it — classify a transaction")
+    with st.form("classify", clear_on_submit=False):
         col1, col2 = st.columns(2)
         day_of_week = col1.selectbox("Day of week", range(7),
                                      format_func=lambda i: ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"][i])
-        hour = col1.number_input("Hour (0-23)", 0, 23, 12)
+        hour = col1.number_input("Hour (0–23)", 0, 23, 12)
         month_num = col2.slider("Month of year", 1, 12, 3)
         amount = col2.number_input("Amount ($)", 0.0, 10_000.0, 25.0)
-        submitted = st.form_submit_button("Classify")
+        submitted = st.form_submit_button("Classify", width="stretch")
     if submitted:
         try:
             model = load_model()
@@ -363,11 +404,10 @@ with tab_ml:
         except Exception as e:
             st.error(f"Model not ready: {e}")
 
-# recurring leaks
-with tab_anomalies:
+# ---- Leaks
+with tab_leaks:
     st.subheader("Recurring spending leaks")
-    st.caption("A category is flagged when monthly spend exceeds its recent mean + 2σ. "
-               "Flagged in ≥2 months → marked *recurring*.")
+    st.caption("A category is flagged when monthly spend exceeds its recent mean + 2σ. Flagged in ≥2 months → marked *recurring*.")
     anoms = detect_anomalies(df)
     if anoms.empty:
         st.info("No anomalies detected in the last 6 months.")
@@ -376,7 +416,7 @@ with tab_anomalies:
         n_rec = int(anoms[anoms["recurring"]]["category"].nunique()) if (anoms["recurring"]).any() else 0
         st.metric("Recurring flagged categories", n_rec)
 
-# cash-flow forecast
+# ---- Cash-flow forecast
 with tab_forecast:
     st.subheader(f"Cash-flow forecast — {fcast['month'] if fcast else 'latest month'}")
     if not fcast:
@@ -392,7 +432,7 @@ with tab_forecast:
         st.line_chart(pd.Series(fcast["series"]), height=260)
         st.caption("Daily spend, in-month days so far — remaining days are projected at the current pace")
 
-# copilot agent
+# ---- Copilot
 with tab_copilot:
     st.subheader("Recommendation cards")
     for rec in agent.recommendations():
@@ -401,7 +441,15 @@ with tab_copilot:
             st.caption(rec["detail"])
     st.divider()
     st.subheader("Ask the copilot")
-    st.caption("Budgets · savings targets · anomalies · forecast · top categories")
+
+    EXAMPLES = ["Where am I leaking?", "What's my savings target?", "Forecast for this month", "My top categories", "Realistic budgets"]
+    cols = st.columns(len(EXAMPLES))
+    for col, ex in zip(cols, EXAMPLES):
+        if col.button(ex, key=f"chip_{ex}"):
+            st.session_state["qans"] = agent.ask(ex)
+
     q = st.text_input("Your question", placeholder="e.g. where am I leaking money?", label_visibility="collapsed")
-    if st.button("Ask", type="primary") and q:
-        st.chat_message("assistant").markdown(agent.ask(q))
+    if st.button("Ask", type="primary", width="stretch") and q:
+        st.session_state["qans"] = agent.ask(q)
+    if st.session_state.get("qans"):
+        st.chat_message("assistant").markdown(st.session_state["qans"])
